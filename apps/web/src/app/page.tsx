@@ -81,6 +81,7 @@ export default function SyncBoardApp() {
   const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null);
 
   const [newTaskTitle, setNewTaskTitle] = useState("");
+  const [newTaskPriority, setNewTaskPriority] = useState<number>(2);
   const [showActivity, setShowActivity] = useState(false);
   const [auditItems, setAuditItems] = useState<AuditItem[]>([]);
   const [auditCursor, setAuditCursor] = useState<string | null>(null);
@@ -232,6 +233,32 @@ export default function SyncBoardApp() {
     }
   }
 
+  async function handleDemoLogin() {
+    setBanner(null);
+    try {
+      const res = await apiFetch<{ accessToken: string; user: User }>(
+        "/api/auth/login",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            email: "demo@syncboard.io",
+            password: "demo12345",
+          }),
+        },
+        false
+      );
+      setAccessToken(res.accessToken);
+      setUser(res.user);
+      await loadWorkspaces();
+    } catch (err) {
+      setBanner(
+        err instanceof Error
+          ? err.message
+          : "Demo account not seeded (start API with DEMO_MODE=true)"
+      );
+    }
+  }
+
   async function handleCreateWorkspace() {
     const name = window.prompt("Workspace name (e.g., Acme Engineering):");
     if (!name) return;
@@ -286,7 +313,7 @@ export default function SyncBoardApp() {
             projectId: activeProjectId,
             title: newTaskTitle.trim(),
             status: "TODO",
-            priority: 2,
+            priority: newTaskPriority,
           }),
         }
       );
@@ -296,6 +323,50 @@ export default function SyncBoardApp() {
       );
     } catch (err) {
       setBanner(err instanceof Error ? err.message : "Failed to create task");
+    }
+  }
+
+  async function handleChangePriority(task: TaskDTO, priority: number) {
+    if (!activeWsId || task.priority === priority) return;
+    const clientMutationId = crypto.randomUUID();
+    pendingMutations.current.add(clientMutationId);
+    const snapshot = tasks;
+
+    setTasks((prev) =>
+      prev.map((t) => (t.id === task.id ? { ...t, priority } : t))
+    );
+
+    try {
+      const res = await apiFetch<{ task: TaskDTO }>(
+        `/api/workspaces/${activeWsId}/tasks/${task.id}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            priority,
+            expectedVersion: task.version,
+            clientMutationId,
+          }),
+        }
+      );
+      setTasks((prev) =>
+        prev.map((t) => (t.id === res.task.id ? res.task : t))
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const serverState = err.body.serverState as TaskDTO | null;
+        setBanner(
+          "Conflict detected: another teammate updated this task first. Board synced to latest state."
+        );
+        if (serverState) {
+          setTasks((prev) =>
+            prev.map((t) => (t.id === serverState.id ? serverState : t))
+          );
+          return;
+        }
+      } else {
+        setBanner(err instanceof Error ? err.message : "Failed to update priority");
+      }
+      setTasks(snapshot);
     }
   }
 
@@ -389,10 +460,15 @@ export default function SyncBoardApp() {
   async function handleUpgradeBilling() {
     if (!activeWsId) return;
     try {
-      const res = await apiFetch<{ url: string | null }>(
+      const res = await apiFetch<{ url: string | null; demoUpgraded?: boolean }>(
         `/api/workspaces/${activeWsId}/billing/checkout`,
         { method: "POST" }
       );
+      if (res.demoUpgraded) {
+        setBanner("Workspace upgraded to PRO tier in Demo Mode!");
+        await loadWorkspaces();
+        return;
+      }
       if (res.url) {
         window.location.href = res.url;
       } else {
@@ -473,6 +549,13 @@ export default function SyncBoardApp() {
               {authMode === "login" ? "Sign In" : "Create Account"}
             </button>
           </form>
+          <button
+            type="button"
+            onClick={() => void handleDemoLogin()}
+            className="mt-3 w-full rounded-lg border border-emerald-500/40 bg-emerald-500/10 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+          >
+            Launch Instant Demo (demo@syncboard.io)
+          </button>
           <button
             onClick={() => setAuthMode(authMode === "login" ? "register" : "login")}
             className="mt-4 w-full text-center text-xs text-zinc-400 hover:text-zinc-200"
@@ -613,6 +696,17 @@ export default function SyncBoardApp() {
                 onChange={(e) => setNewTaskTitle(e.target.value)}
                 className="w-64 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs outline-none focus:border-indigo-500"
               />
+              <select
+                aria-label="New task priority"
+                value={newTaskPriority}
+                onChange={(e) => setNewTaskPriority(Number(e.target.value))}
+                className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-xs outline-none focus:border-indigo-500"
+              >
+                <option value={0}>Urgent</option>
+                <option value={1}>High</option>
+                <option value={2}>Medium</option>
+                <option value={3}>Low</option>
+              </select>
               <button
                 type="submit"
                 className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
@@ -677,11 +771,36 @@ export default function SyncBoardApp() {
                           }`}
                         >
                           <div className="mb-2 flex items-center justify-between gap-2">
-                            <span
-                              className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${badge.cls}`}
-                            >
-                              {badge.label}
-                            </span>
+                            {canWrite ? (
+                              <select
+                                aria-label="Task priority"
+                                value={task.priority}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onChange={(e) =>
+                                  void handleChangePriority(task, Number(e.target.value))
+                                }
+                                className={`cursor-pointer rounded border px-1.5 py-0.5 text-[10px] font-medium outline-none bg-zinc-950 ${badge.cls}`}
+                              >
+                                <option value={0} className="bg-zinc-950 text-zinc-100">
+                                  Urgent
+                                </option>
+                                <option value={1} className="bg-zinc-950 text-zinc-100">
+                                  High
+                                </option>
+                                <option value={2} className="bg-zinc-950 text-zinc-100">
+                                  Medium
+                                </option>
+                                <option value={3} className="bg-zinc-950 text-zinc-100">
+                                  Low
+                                </option>
+                              </select>
+                            ) : (
+                              <span
+                                className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${badge.cls}`}
+                              >
+                                {badge.label}
+                              </span>
+                            )}
                             <span className="font-mono text-[10px] text-zinc-500">
                               v{task.version} · {task.position}
                             </span>

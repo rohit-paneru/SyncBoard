@@ -26,14 +26,19 @@ export async function initRealtimeServer(
     transports: ["websocket", "polling"],
   });
 
-  try {
-    const { pubClient, subClient } = createPubSubClients();
-    io.adapter(createAdapter(pubClient, subClient));
-    pubSubCleanup = async () => {
-      await Promise.all([pubClient.quit(), subClient.quit()]);
-    };
-  } catch (err) {
-    console.warn("Socket.io Redis adapter unavailable; falling back to local adapter", err);
+  if (!env.DEMO_MODE) {
+    try {
+      const { pubClient, subClient } = createPubSubClients();
+      io.adapter(createAdapter(pubClient, subClient));
+      pubSubCleanup = async () => {
+        await Promise.all([pubClient.quit(), subClient.quit()]);
+      };
+    } catch (err) {
+      console.warn(
+        "Socket.io Redis adapter unavailable; falling back to local adapter",
+        err
+      );
+    }
   }
 
   // Authenticate every WebSocket handshake via JWT

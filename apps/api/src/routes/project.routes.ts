@@ -1,6 +1,9 @@
+import crypto from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { CreateProjectSchema } from "@syncboard/shared";
+import { getEnv } from "../config/env.js";
 import { withTenantTransaction } from "../db/pool.js";
+import { getDemoStore } from "../demo/store.js";
 import {
   requireWorkspacePermission,
   type AuthenticatedRequest,
@@ -12,6 +15,12 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: [requireWorkspacePermission("tasks:read")] },
     async (request) => {
       const req = request as AuthenticatedRequest;
+      if (getEnv().DEMO_MODE) {
+        const projects = Array.from(getDemoStore().projects.values())
+          .filter((p) => p.workspaceId === req.workspaceId)
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        return { projects };
+      }
       const projects = await withTenantTransaction(
         req.workspaceId!,
         async (client) => {
@@ -52,6 +61,35 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       const parsed = CreateProjectSchema.safeParse(request.body);
       if (!parsed.success) {
         return reply.code(400).send({ error: parsed.error.flatten() });
+      }
+
+      if (getEnv().DEMO_MODE) {
+        const store = getDemoStore();
+        const ws = store.workspaces.get(req.workspaceId!);
+        const existing = Array.from(store.projects.values()).filter(
+          (p) => p.workspaceId === req.workspaceId
+        );
+        if (ws?.planTier === "FREE" && existing.length >= 2) {
+          return reply.code(402).send({
+            error: "Free plan allows up to 2 projects. Upgrade to PRO.",
+            code: "PLAN_LIMIT_REACHED",
+          });
+        }
+        if (existing.some((p) => p.key === parsed.data.key)) {
+          return reply
+            .code(409)
+            .send({ error: "Project key already exists in this workspace" });
+        }
+        const project = {
+          id: crypto.randomUUID(),
+          workspaceId: req.workspaceId!,
+          name: parsed.data.name,
+          key: parsed.data.key,
+          description: parsed.data.description ?? null,
+          createdAt: new Date().toISOString(),
+        };
+        store.projects.set(project.id, project);
+        return reply.code(201).send({ project });
       }
 
       try {

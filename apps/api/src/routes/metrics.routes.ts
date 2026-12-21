@@ -1,10 +1,20 @@
 import type { FastifyInstance } from "fastify";
+import { getEnv } from "../config/env.js";
 import { getPool } from "../db/pool.js";
 import { getRedisClient } from "../redis/client.js";
 import { register } from "../metrics/prometheus.js";
 
 export async function metricsRoutes(app: FastifyInstance): Promise<void> {
   app.get("/health", async (_request, reply) => {
+    if (getEnv().DEMO_MODE) {
+      return {
+        status: "ok",
+        mode: "demo-in-memory",
+        checks: { store: "ok", realtime: "ok" },
+        uptimeSeconds: Math.floor(process.uptime()),
+      };
+    }
+
     const checks: Record<string, string> = { postgres: "down", redis: "down" };
     try {
       await getPool().query("SELECT 1");

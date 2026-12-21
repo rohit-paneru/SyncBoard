@@ -9,6 +9,7 @@
   ],
   "scripts": {
     "dev:api": "npm --workspace=@syncboard/api run dev",
+    "dev:api:demo": "cmd /c \"set DEMO_MODE=true&& npm --workspace=@syncboard/api run dev\"",
     "dev:worker": "npm --workspace=@syncboard/api run dev:worker",
     "dev:web": "npm --workspace=@syncboard/web run dev",
     "build": "npm run build --workspaces --if-present",

@@ -1,5 +1,7 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { Redis } from "ioredis";
+import { getEnv } from "../config/env.js";
+import { getDemoStore } from "../demo/store.js";
 import { getRedisClient } from "./client.js";
 
 /**
@@ -92,13 +94,14 @@ export function createRateLimiterHook(opts: RateLimitOptions) {
     const key = `rl:${opts.keyPrefix}:${actor}`;
 
     try {
-      const redis = getRedisClient();
-      const res = await consumeTokenBucket(
-        redis,
-        key,
-        opts.capacity,
-        opts.refillPerSecond
-      );
+      const res = getEnv().DEMO_MODE
+        ? getDemoStore().consumeTokenBucket(key, opts.capacity, opts.refillPerSecond)
+        : await consumeTokenBucket(
+            getRedisClient(),
+            key,
+            opts.capacity,
+            opts.refillPerSecond
+          );
 
       reply.header("X-RateLimit-Limit", String(opts.capacity));
       reply.header("X-RateLimit-Remaining", String(res.remaining));

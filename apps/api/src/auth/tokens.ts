@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
 import { getEnv } from "../config/env.js";
+import { getDemoStore } from "../demo/store.js";
 import { getRedisClient } from "../redis/client.js";
 
 export interface AccessTokenClaims {
@@ -48,9 +49,23 @@ export async function issueRefreshToken(
   familyId: string = crypto.randomUUID()
 ): Promise<{ rawToken: string; familyId: string }> {
   const env = getEnv();
-  const redis = getRedisClient();
   const rawToken = crypto.randomBytes(48).toString("base64url");
   const tokenHash = hashRefreshToken(rawToken);
+  const ttl = env.REFRESH_TOKEN_TTL_SECONDS;
+
+  if (env.DEMO_MODE) {
+    const store = getDemoStore();
+    store.refreshTokens.set(tokenHash, {
+      userId,
+      email,
+      familyId,
+      used: false,
+      expiresAtMs: Date.now() + ttl * 1000,
+    });
+    return { rawToken, familyId };
+  }
+
+  const redis = getRedisClient();
 
   const meta: StoredRefreshMetadata = {
     userId,
@@ -59,7 +74,6 @@ export async function issueRefreshToken(
     used: false,
   };
 
-  const ttl = env.REFRESH_TOKEN_TTL_SECONDS;
   await redis
     .multi()
     .set(`rt:${tokenHash}`, JSON.stringify(meta), "EX", ttl)
@@ -81,8 +95,33 @@ export async function rotateRefreshToken(rawToken: string): Promise<{
   userId: string;
   email: string;
 }> {
-  const redis = getRedisClient();
+  const env = getEnv();
   const tokenHash = hashRefreshToken(rawToken);
+
+  if (env.DEMO_MODE) {
+    const store = getDemoStore();
+    const meta = store.refreshTokens.get(tokenHash);
+    if (!meta || meta.expiresAtMs < Date.now()) {
+      throw new Error("INVALID_REFRESH_TOKEN");
+    }
+    if (meta.used) {
+      for (const [k, v] of store.refreshTokens.entries()) {
+        if (v.familyId === meta.familyId) store.refreshTokens.delete(k);
+      }
+      throw new Error("REFRESH_TOKEN_REUSE_DETECTED");
+    }
+    meta.used = true;
+    const next = await issueRefreshToken(meta.userId, meta.email, meta.familyId);
+    const accessToken = signAccessToken({ sub: meta.userId, email: meta.email });
+    return {
+      accessToken,
+      refreshToken: next.rawToken,
+      userId: meta.userId,
+      email: meta.email,
+    };
+  }
+
+  const redis = getRedisClient();
   const key = `rt:${tokenHash}`;
   const rawMeta = await redis.get(key);
 
@@ -127,8 +166,18 @@ export async function rotateRefreshToken(rawToken: string): Promise<{
 }
 
 export async function revokeRefreshToken(rawToken: string): Promise<void> {
-  const redis = getRedisClient();
   const tokenHash = hashRefreshToken(rawToken);
+  if (getEnv().DEMO_MODE) {
+    const store = getDemoStore();
+    const meta = store.refreshTokens.get(tokenHash);
+    if (!meta) return;
+    for (const [k, v] of store.refreshTokens.entries()) {
+      if (v.familyId === meta.familyId) store.refreshTokens.delete(k);
+    }
+    return;
+  }
+
+  const redis = getRedisClient();
   const rawMeta = await redis.get(`rt:${tokenHash}`);
   if (!rawMeta) return;
   const meta = JSON.parse(rawMeta) as StoredRefreshMetadata;

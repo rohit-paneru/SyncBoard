@@ -18,11 +18,30 @@ import { emitWorkspaceEvent } from "../realtime/socket.js";
 import { getNotificationQueue } from "../workers/queue.js";
 import { createUpgradeCheckoutSession } from "../services/billing.service.js";
 import { getEnv } from "../config/env.js";
+import { getDemoStore } from "../demo/store.js";
 
 export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
   // List user's workspaces
   app.get("/", { preHandler: [requireAuth] }, async (request) => {
     const req = request as AuthenticatedRequest;
+    if (getEnv().DEMO_MODE) {
+      const store = getDemoStore();
+      const workspaces = Array.from(store.members.values())
+        .filter((m) => m.userId === req.userId)
+        .map((m) => {
+          const w = store.workspaces.get(m.workspaceId)!;
+          return {
+            id: w.id,
+            name: w.name,
+            slug: w.slug,
+            planTier: w.planTier,
+            role: m.role,
+            createdAt: w.createdAt,
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      return { workspaces };
+    }
     const res = await getPool().query<{
       id: string;
       name: string;
@@ -60,6 +79,40 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const { name, slug } = parsed.data;
+    if (getEnv().DEMO_MODE) {
+      const store = getDemoStore();
+      for (const w of store.workspaces.values()) {
+        if (w.slug === slug) {
+          return reply.code(409).send({ error: "Workspace slug already exists" });
+        }
+      }
+      const ws = {
+        id: crypto.randomUUID(),
+        name,
+        slug,
+        planTier: "FREE" as const,
+        createdBy: req.userId,
+        createdAt: new Date().toISOString(),
+      };
+      store.workspaces.set(ws.id, ws);
+      store.members.set(`${ws.id}:${req.userId}`, {
+        workspaceId: ws.id,
+        userId: req.userId,
+        role: "OWNER",
+        joinedAt: ws.createdAt,
+      });
+      return reply.code(201).send({
+        workspace: {
+          id: ws.id,
+          name: ws.name,
+          slug: ws.slug,
+          planTier: ws.planTier,
+          role: "OWNER",
+          createdAt: ws.createdAt,
+        },
+      });
+    }
+
     try {
       const ws = await withTransaction(async (client) => {
         const created = await client.query<{
@@ -154,6 +207,21 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         .update(rawToken)
         .digest("hex");
       const expiresAt = new Date(Date.now() + 72 * 3600 * 1000);
+
+      if (getEnv().DEMO_MODE) {
+        getDemoStore().invitations.set(tokenHash, {
+          tokenHash,
+          workspaceId: req.workspaceId!,
+          email: parsed.data.email.toLowerCase(),
+          role: parsed.data.role,
+          expiresAt,
+          acceptedAt: null,
+        });
+        return reply.code(201).send({
+          inviteToken: rawToken,
+          expiresAt: expiresAt.toISOString(),
+        });
+      }
 
       await getPool().query(
         `INSERT INTO invitations (workspace_id, email, role, token_hash, invited_by, expires_at)
@@ -327,6 +395,11 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: [requireWorkspacePermission("workspace:billing")] },
     async (request) => {
       const req = request as AuthenticatedRequest;
+      if (getEnv().DEMO_MODE) {
+        const ws = getDemoStore().workspaces.get(req.workspaceId!);
+        if (ws) ws.planTier = "PRO";
+        return { url: null, sessionId: "demo_session", demoUpgraded: true };
+      }
       const origin = getEnv().CORS_ORIGIN.split(",")[0];
       const session = await createUpgradeCheckoutSession({
         workspaceId: req.workspaceId!,

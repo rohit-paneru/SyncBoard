@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import {
   decodeCursor,
   encodeCursor,
@@ -6,7 +7,9 @@ import {
   type TaskDTO,
   type TaskStatus,
 } from "@syncboard/shared";
+import { getEnv } from "../config/env.js";
 import { withTenantTransaction } from "../db/pool.js";
+import { getDemoStore } from "../demo/store.js";
 import { getRedisClient } from "../redis/client.js";
 import { emitWorkspaceEvent } from "../realtime/socket.js";
 import { getNotificationQueue, getRebalanceQueue } from "../workers/queue.js";
@@ -54,6 +57,21 @@ export async function listBoardTasks(
   workspaceId: string,
   projectId: string
 ): Promise<TaskDTO[]> {
+  if (getEnv().DEMO_MODE) {
+    const store = getDemoStore();
+    return Array.from(store.tasks.values())
+      .filter((t) => t.workspaceId === workspaceId && t.projectId === projectId)
+      .sort((a, b) =>
+        a.status !== b.status
+          ? a.status.localeCompare(b.status)
+          : a.position < b.position
+          ? -1
+          : a.position > b.position
+          ? 1
+          : 0
+      );
+  }
+
   const cacheKey = `board:${workspaceId}:${projectId}`;
   const redis = getRedisClient();
 
@@ -91,6 +109,7 @@ async function invalidateBoardCache(
   workspaceId: string,
   projectId: string
 ): Promise<void> {
+  if (getEnv().DEMO_MODE) return;
   try {
     await getRedisClient().del(`board:${workspaceId}:${projectId}`);
   } catch {
@@ -108,6 +127,52 @@ export async function createTask(params: {
   priority: number;
   assigneeId?: string | null;
 }): Promise<TaskDTO> {
+  if (getEnv().DEMO_MODE) {
+    const store = getDemoStore();
+    const col = Array.from(store.tasks.values())
+      .filter(
+        (t) =>
+          t.workspaceId === params.workspaceId &&
+          t.projectId === params.projectId &&
+          t.status === params.status
+      )
+      .sort((a, b) => (a.position < b.position ? -1 : a.position > b.position ? 1 : 0));
+    const lastPos = col[col.length - 1]?.position ?? null;
+    const now = new Date().toISOString();
+    const created: TaskDTO = {
+      id: crypto.randomUUID(),
+      workspaceId: params.workspaceId,
+      projectId: params.projectId,
+      title: params.title,
+      description: params.description ?? null,
+      status: params.status,
+      priority: params.priority,
+      position: generateKeyBetween(lastPos, null),
+      assigneeId: params.assigneeId ?? null,
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.tasks.set(created.id, created);
+    store.auditLogs.push({
+      id: crypto.randomUUID(),
+      workspaceId: params.workspaceId,
+      actorId: params.actorId,
+      action: "task.created",
+      entityType: "task",
+      entityId: created.id,
+      metadata: { title: created.title, status: created.status },
+      createdAt: now,
+    });
+    emitWorkspaceEvent(params.workspaceId, {
+      type: "task:created",
+      workspaceId: params.workspaceId,
+      projectId: params.projectId,
+      task: created,
+    });
+    return created;
+  }
+
   const task = await withTenantTransaction(params.workspaceId, async (client) => {
     // Append at end of target column using current max position
     const tailRes = await client.query<{ position: string }>(
@@ -189,6 +254,47 @@ export async function moveTask(params: {
     params.prevPosition,
     params.nextPosition
   );
+
+  if (getEnv().DEMO_MODE) {
+    const store = getDemoStore();
+    const existing = store.tasks.get(params.taskId);
+    if (
+      !existing ||
+      existing.workspaceId !== params.workspaceId ||
+      existing.version !== params.expectedVersion
+    ) {
+      throw new VersionConflictError(
+        existing && existing.workspaceId === params.workspaceId ? existing : null
+      );
+    }
+    const now = new Date().toISOString();
+    const updated: TaskDTO = {
+      ...existing,
+      status: params.status,
+      position: newPosition,
+      version: existing.version + 1,
+      updatedAt: now,
+    };
+    store.tasks.set(updated.id, updated);
+    store.auditLogs.push({
+      id: crypto.randomUUID(),
+      workspaceId: params.workspaceId,
+      actorId: params.actorId,
+      action: "task.moved",
+      entityType: "task",
+      entityId: updated.id,
+      metadata: { status: updated.status, position: updated.position },
+      createdAt: now,
+    });
+    emitWorkspaceEvent(params.workspaceId, {
+      type: "task:moved",
+      workspaceId: params.workspaceId,
+      projectId: updated.projectId,
+      task: updated,
+      clientMutationId: params.clientMutationId,
+    });
+    return updated;
+  }
 
   const updated = await withTenantTransaction(params.workspaceId, async (client) => {
     const res = await client.query<TaskRow>(
@@ -285,6 +391,51 @@ export async function updateTask(params: {
   expectedVersion: number;
   clientMutationId?: string;
 }): Promise<TaskDTO> {
+  if (getEnv().DEMO_MODE) {
+    const store = getDemoStore();
+    const existing = store.tasks.get(params.taskId);
+    if (
+      !existing ||
+      existing.workspaceId !== params.workspaceId ||
+      existing.version !== params.expectedVersion
+    ) {
+      throw new VersionConflictError(
+        existing && existing.workspaceId === params.workspaceId ? existing : null
+      );
+    }
+    const now = new Date().toISOString();
+    const updated: TaskDTO = {
+      ...existing,
+      title: params.title ?? existing.title,
+      description:
+        params.description !== undefined ? params.description : existing.description,
+      priority: params.priority ?? existing.priority,
+      assigneeId:
+        params.assigneeId !== undefined ? params.assigneeId : existing.assigneeId,
+      version: existing.version + 1,
+      updatedAt: now,
+    };
+    store.tasks.set(updated.id, updated);
+    store.auditLogs.push({
+      id: crypto.randomUUID(),
+      workspaceId: params.workspaceId,
+      actorId: params.actorId,
+      action: "task.updated",
+      entityType: "task",
+      entityId: updated.id,
+      metadata: { title: updated.title, priority: updated.priority },
+      createdAt: now,
+    });
+    emitWorkspaceEvent(params.workspaceId, {
+      type: "task:updated",
+      workspaceId: params.workspaceId,
+      projectId: updated.projectId,
+      task: updated,
+      clientMutationId: params.clientMutationId,
+    });
+    return updated;
+  }
+
   const { updated, previousAssigneeId } = await withTenantTransaction(
     params.workspaceId,
     async (client) => {
@@ -375,6 +526,47 @@ export async function listAuditFeed(params: {
 }) {
   const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
   const decoded = params.cursor ? decodeCursor(params.cursor) : null;
+
+  if (getEnv().DEMO_MODE) {
+    const store = getDemoStore();
+    const sorted = store.auditLogs
+      .filter((a) => a.workspaceId === params.workspaceId)
+      .sort((a, b) =>
+        a.createdAt !== b.createdAt
+          ? b.createdAt.localeCompare(a.createdAt)
+          : b.id.localeCompare(a.id)
+      )
+      .filter((a) => {
+        if (!decoded) return true;
+        if (a.createdAt < decoded.createdAt) return true;
+        if (a.createdAt === decoded.createdAt && a.id < decoded.id) return true;
+        return false;
+      });
+
+    const hasNextPage = sorted.length > limit;
+    const items = sorted.slice(0, limit).map((r) => {
+      const actor = r.actorId ? store.users.get(r.actorId) : null;
+      return {
+        id: r.id,
+        action: r.action,
+        entityType: r.entityType,
+        entityId: r.entityId,
+        metadata: r.metadata,
+        actorName: actor?.fullName ?? null,
+        actorEmail: actor?.email ?? null,
+        createdAt: r.createdAt,
+      };
+    });
+    const last = items[items.length - 1];
+    return {
+      items,
+      nextCursor:
+        hasNextPage && last
+          ? encodeCursor({ createdAt: last.createdAt, id: last.id })
+          : null,
+      hasNextPage,
+    };
+  }
 
   return withTenantTransaction(params.workspaceId, async (client) => {
     const query = decoded

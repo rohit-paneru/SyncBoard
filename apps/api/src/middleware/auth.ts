@@ -5,7 +5,9 @@ import {
   type WorkspaceRole,
 } from "@syncboard/shared";
 import { verifyAccessToken } from "../auth/tokens.js";
+import { getEnv } from "../config/env.js";
 import { getPool } from "../db/pool.js";
+import { getDemoStore } from "../demo/store.js";
 import { getRedisClient } from "../redis/client.js";
 
 const PERMISSION_CACHE_TTL_SEC = 300; // 5 minutes; invalidated on role change
@@ -28,6 +30,7 @@ export async function invalidateWorkspaceRoleCache(
   workspaceId: string,
   userId: string
 ): Promise<void> {
+  if (getEnv().DEMO_MODE) return;
   try {
     await getRedisClient().del(permissionCacheKey(workspaceId, userId));
   } catch {
@@ -39,6 +42,10 @@ export async function getMemberRole(
   workspaceId: string,
   userId: string
 ): Promise<WorkspaceRole | null> {
+  if (getEnv().DEMO_MODE) {
+    return getDemoStore().members.get(`${workspaceId}:${userId}`)?.role ?? null;
+  }
+
   const cacheKey = permissionCacheKey(workspaceId, userId);
   const redis = getRedisClient();
 
